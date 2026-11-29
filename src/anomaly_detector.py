@@ -1,63 +1,99 @@
 import csv
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List
 
+THRESHOLDS = {
+    "temperature_c": 60.0,
+    "vibration_mm_s": 5.0,
+    "current_a": 10.0,
+}
 
-@dataclass
-class ThresholdRule:
-    min_val: float
-    max_val: float
-
-
-DEFAULT_THRESHOLDS: Dict[str, ThresholdRule] = {
-    "temperature_c": ThresholdRule(min_val=0.0, max_val=70.0),
-    "vibration_mm_s": ThresholdRule(min_val=0.0, max_val=4.5),
-    "current_a": ThresholdRule(min_val=0.1, max_val=8.0),
+# Sudden jump limits between consecutive readings from the same device
+SPIKE_LIMITS = {
+    "temperature_c": 15.0,
+    "vibration_mm_s": 3.0,
+    "current_a": 4.0,
 }
 
 
-def detect_anomalies(
-    rows: List[Dict[str, str]],
-    thresholds: Dict[str, ThresholdRule] = DEFAULT_THRESHOLDS,
-) -> List[Dict[str, str]]:
-    """Flag rows where numeric telemetry metrics fall outside safe thresholds."""
-    alerts: List[Dict[str, str]] = []
+def run_pipeline(input_csv: str, output_csv: str) -> list[dict]:
+    alerts = []
+    last_values = {}
+    total_rows = 0
 
-    for row in rows:
-        for metric, rule in thresholds.items():
-            raw_val = row.get(metric)
-            if raw_val is None or raw_val == "":
+    with open(input_csv, mode="r", newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        for row_num, row in enumerate(reader, start=2):
+            total_rows += 1
+            device_id = row.get("device_id", "UNKNOWN").strip() or "UNKNOWN"
+            timestamp = row.get("timestamp", "UNKNOWN").strip() or "UNKNOWN"
+
+            try:
+                metrics = {
+                    "temperature_c": float(row["temperature_c"]),
+                    "vibration_mm_s": float(row["vibration_mm_s"]),
+                    "current_a": float(row["current_a"]),
+                }
+            except (ValueError, KeyError, TypeError) as exc:
+                alerts.append({
+                    "row": row_num,
+                    "timestamp": timestamp,
+                    "device_id": device_id,
+                    "severity": "HIGH",
+                    "findings": f"Invalid or missing numeric reading ({exc})",
+                })
                 continue
-            value = float(raw_val)
-            if value < rule.min_val or value > rule.max_val:
-                alerts.append(
-                    {
-                        "timestamp": row.get("timestamp", ""),
-                        "device_id": row.get("device_id", ""),
-                        "metric": metric,
-                        "value": str(value),
-                        "allowed_range": f"[{rule.min_val}, {rule.max_val}]",
-                        "severity": "HIGH",
-                    }
-                )
+
+            findings = []
+            severity = "MEDIUM"
+
+            for metric, value in metrics.items():
+                limit = THRESHOLDS[metric]
+                if value > limit:
+                    findings.append(f"{metric}={value} exceeded threshold ({limit})")
+                    severity = "HIGH"
+
+                prev_key = (device_id, metric)
+                if prev_key in last_values:
+                    delta = abs(value - last_values[prev_key])
+                    if delta > SPIKE_LIMITS[metric]:
+                        findings.append(
+                            f"{metric} sudden spike of {delta:.2f} (limit {SPIKE_LIMITS[metric]})"
+                        )
+                last_values[prev_key] = value
+
+            if findings:
+                alerts.append({
+                    "row": row_num,
+                    "timestamp": timestamp,
+                    "device_id": device_id,
+                    "severity": severity,
+                    "findings": "; ".join(findings),
+                })
+
+    Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
+    with open(output_csv, mode="w", newline="", encoding="utf-8") as out_file:
+        fieldnames = ["row", "timestamp", "device_id", "severity", "findings"]
+        writer = csv.DictWriter(out_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(alerts)
+
+    print(f"Processed {total_rows} telemetry rows.")
+    print(f"Anomalies flagged: {len(alerts)} | Saved report to: {output_csv}")
+    for alert in alerts:
+        print(
+            f"[{alert['severity']}] Row {alert['row']} | {alert['timestamp']} | "
+            f"{alert['device_id']} -> {alert['findings']}"
+        )
 
     return alerts
 
 
-def run_pipeline(csv_path: Path) -> List[Dict[str, str]]:
-    with csv_path.open("r", newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        rows = list(reader)
-    return detect_anomalies(rows)
+def main() -> None:
+    base_dir = Path(__file__).resolve().parent.parent
+    input_path = base_dir / "data" / "sample_telemetry.csv"
+    output_path = base_dir / "data" / "alerts_report.csv"
+    run_pipeline(str(input_path), str(output_path))
 
 
 if __name__ == "__main__":
-    sample_file = Path(__file__).resolve().parent.parent / "data" / "sample_telemetry.csv"
-    found_alerts = run_pipeline(sample_file)
-    print(f"Total anomalies detected: {len(found_alerts)}")
-    for alert in found_alerts:
-        print(
-            f"[{alert['severity']}] {alert['timestamp']} | {alert['device_id']} | "
-            f"{alert['metric']}={alert['value']} (allowed {alert['allowed_range']})"
-        )
+    main()
