@@ -18,3 +18,5 @@ Machines, motors, and monitoring systems produce continuous sensor readings such
 ├── src/
 │   └── anomaly_detector.py     # TRL-2 partial prototype for threshold anomaly checks
 └── README.md                   # Project overview, setup, and roadmap
+ 
+BY BIGU DAS 
